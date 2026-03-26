@@ -54,6 +54,7 @@ from typing import (
     get_type_hints,
 )
 from types import UnionType
+import dataclasses
 import inspect
 
 NumericToTVMFFIDtype = {
@@ -298,6 +299,34 @@ def _convert_single_arg(
             return spec.Stream(arg_name)
     elif isinstance(arg, cuda.CUstream):
         return spec.Stream(arg_name)
+    elif arg_type is not None and dataclasses.is_dataclass(arg_type) and isinstance(arg_type, type):
+        # Handle dataclass - normalize to TupleParam like NamedTuple
+        # Also inject __tvm_ffi_value__ so runtime calls unpack to tuple
+        if not hasattr(arg_type, "__tvm_ffi_value__"):
+            def _make_tvm_ffi_value(cls):
+                dc_field_names = [f.name for f in dataclasses.fields(cls)]
+                def __tvm_ffi_value__(self):
+                    return tuple(getattr(self, name) for name in dc_field_names)
+                return __tvm_ffi_value__
+            arg_type.__tvm_ffi_value__ = _make_tvm_ffi_value(arg_type)
+
+        type_hints = get_type_hints(arg_type)
+        dc_fields = dataclasses.fields(arg_type)
+
+        if not isinstance(arg, arg_type):
+            raise DSLRuntimeError(
+                f"Expected {arg_type.__name__} instance for argument {arg_name}, got {type(arg)}"
+            )
+
+        tuple_params = []
+        for i, f in enumerate(dc_fields):
+            elem_name = f"{arg_name}[{i}]"
+            elem_val = getattr(arg, f.name)
+            elem_type = type_hints.get(f.name, None)
+            elem_param = _convert_single_arg(elem_val, elem_name, elem_type, ctx)
+            tuple_params.append(elem_param)
+
+        return spec.TupleParam(arg_name, tuple_params)
     elif arg_type is not None and hasattr(arg_type, "_fields"):
         # Handle NamedTuple - normalize to Tuple by order of fields, ignoring defaults
         # Get field types from annotations
